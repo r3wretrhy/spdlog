@@ -11,6 +11,7 @@
 #include <spdlog/common.h>
 #include <spdlog/details/periodic_worker.h>
 
+#include <atomic>
 #include <chrono>
 #include <functional>
 #include <memory>
@@ -86,7 +87,7 @@ public:
 
     void drop_all();
 
-    // clean all resources and threads started by the registry
+    // Flush registered loggers, stop registry threads, and drop loggers.
     void shutdown();
 
     std::recursive_mutex &tp_mutex();
@@ -122,6 +123,37 @@ private:
     bool automatic_registration_ = true;
     size_t backtrace_n_messages_ = 0;
 };
+
+// Pending shutdown signal number. -1 means none. >= 0 is the value passed to
+// request_shutdown() (0 when the caller did not name a signal).
+//
+// Compiled library: one data symbol in the spdlog binary, bound at load time,
+// so a signal handler can store it without a lazy PLT lookup.
+// Header-only: one COMDAT, initialized before main (no function-local guard).
+#ifndef SPDLOG_HEADER_ONLY
+extern SPDLOG_API std::atomic<int> shutdown_request_state;
+#else
+template <typename Tag>
+struct shutdown_request_holder {
+    static std::atomic<int> value;
+};
+
+template <typename Tag>
+std::atomic<int> shutdown_request_holder<Tag>::value{-1};
+#endif
+
+inline std::atomic<int> &shutdown_request_state_ref() SPDLOG_NOEXCEPT {
+#ifdef SPDLOG_HEADER_ONLY
+    return shutdown_request_holder<void>::value;
+#else
+    return shutdown_request_state;
+#endif
+}
+
+#if defined(__cpp_lib_atomic_is_always_lock_free)
+static_assert(std::atomic<int>::is_always_lock_free,
+              "request_shutdown() must be lock-free to call from a signal handler");
+#endif
 
 }  // namespace details
 SPDLOG_NAMESPACE_END

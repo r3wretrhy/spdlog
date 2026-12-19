@@ -178,6 +178,34 @@ spdlog::flush_every(std::chrono::seconds(3));
 ```
 
 ---
+#### Shutdown, including from a signal handler
+
+`shutdown()` flushes registered loggers (so a later `_exit` keeps the lines), then stops spdlog's threads. It takes locks. Do not call it from a signal handler.
+
+`request_shutdown(sig)` only stores a lock-free atomic, which is safe in a handler. spdlog does not install handlers for you.
+
+```c++
+void on_signal(int sig) {
+    spdlog::request_shutdown(sig);  // handler: nothing else from spdlog
+}
+
+int main() {
+    std::signal(SIGTERM, on_signal);
+
+    auto logger = spdlog::basic_logger_mt("app", "logs/app.txt");
+    while (!spdlog::shutdown_requested()) {
+        logger->info("tick");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    spdlog::shutdown();  // flush, then drop loggers and the async pool
+}
+```
+
+`shutdown_request_number()` is the value passed from the handler. `wait_for_shutdown_request()` blocks a normal thread until then, if the main loop cannot poll.
+
+For `SIGSEGV` / `SIGABRT`, do not return from the handler (the faulting instruction runs again). Park that thread, and `_exit` from a normal thread after `shutdown()`.
+
+---
 #### Stopwatch
 ```c++
 // Stopwatch support for spdlog

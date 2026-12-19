@@ -26,9 +26,14 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 SPDLOG_NAMESPACE_BEGIN
 namespace details {
+
+#ifndef SPDLOG_HEADER_ONLY
+SPDLOG_API std::atomic<int> shutdown_request_state{-1};
+#endif
 
 SPDLOG_INLINE registry::registry()
     : formatter_(new pattern_formatter()) {
@@ -200,19 +205,46 @@ SPDLOG_INLINE void registry::drop_all() {
     default_logger_.reset();
 }
 
-// clean all resources and threads started by the registry
+// Flush registered loggers, stop registry threads, and drop loggers.
 SPDLOG_INLINE void registry::shutdown() {
     {
         std::lock_guard<std::mutex> lock(flusher_mutex_);
         periodic_flusher_.reset();
     }
 
+    // Keep the loggers alive across pool teardown. drop_all() only drops the
+    // registry's refs; the caller often still holds one, so the FILE buffer
+    // would otherwise never be flushed (fclose runs in the sink destructor).
+    std::vector<std::shared_ptr<logger>> loggers_to_flush;
+    {
+        std::lock_guard<std::mutex> lock(logger_map_mutex_);
+        loggers_to_flush.reserve(loggers_.size());
+        for (auto &item : loggers_) {
+            loggers_to_flush.push_back(item.second);
+        }
+    }
+
     drop_all();
 
     {
         std::lock_guard<std::recursive_mutex> lock(tp_mutex_);
+        // Drain queued messages and join workers. Writes land in sink buffers.
+        // fflush is below, after every worker has left the sinks: a flush
+        // message is not ordered across multiple workers.
         tp_.reset();
     }
+
+    for (auto &lg : loggers_to_flush) {
+        if (!lg) {
+            continue;
+        }
+        // logger::flush() is virtual. async_logger::flush_() only queues a
+        // message, and the pool is already gone, so call the base sink flush.
+        SPDLOG_TRY { lg->logger::flush_(); }
+        SPDLOG_CATCH_STD
+    }
+
+    shutdown_request_state_ref().store(-1, std::memory_order_release);
 }
 
 SPDLOG_INLINE std::recursive_mutex &registry::tp_mutex() { return tp_mutex_; }
