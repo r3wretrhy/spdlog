@@ -47,7 +47,13 @@
 
 SPDLOG_NAMESPACE_BEGIN
 
+namespace details {
+class registry;
+}
+
 class SPDLOG_API logger {
+    friend class details::registry;
+
 public:
     // Empty logger
     explicit logger(std::string name)

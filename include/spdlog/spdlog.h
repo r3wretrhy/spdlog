@@ -10,6 +10,7 @@
 #pragma once
 
 #include <spdlog/common.h>
+#include <spdlog/details/os.h>
 #include <spdlog/details/registry.h>
 #include <spdlog/details/synchronous_factory.h>
 #include <spdlog/logger.h>
@@ -112,8 +113,72 @@ SPDLOG_API void drop(const std::string &name);
 // Drop all references from the registry
 SPDLOG_API void drop_all();
 
-// stop any running threads started by spdlog and clean registry loggers
+// Flush registered loggers, stop threads started by spdlog, and drop them
+// from the registry. File buffers are flushed before this returns, including
+// when the caller still holds the logger. Not safe in a signal handler.
 SPDLOG_API void shutdown();
+
+// Ask a normal thread to shut spdlog down. Async-signal-safe: this only
+// stores a lock-free atomic (negative signal_number is stored as 0).
+// It does not lock, allocate, log, or flush, and spdlog does not install a
+// signal handler. Wait from ordinary code, then call shutdown():
+//
+//   void on_signal(int sig) { spdlog::request_shutdown(sig); }
+//   // elsewhere, not in the handler:
+//   spdlog::wait_for_shutdown_request();
+//   spdlog::shutdown();
+//
+// shutdown() clears the request.
+inline void request_shutdown(int signal_number = 0) SPDLOG_NOEXCEPT {
+    if (signal_number < 0) {
+        signal_number = 0;
+    }
+    details::shutdown_request_state_ref().store(signal_number, std::memory_order_release);
+}
+
+// Async-signal-safe. True after request_shutdown() until shutdown() clears it.
+inline bool shutdown_requested() SPDLOG_NOEXCEPT {
+    return details::shutdown_request_state_ref().load(std::memory_order_acquire) >= 0;
+}
+
+// Async-signal-safe. Signal number from the latest request_shutdown(), or -1
+// when nothing is pending.
+inline int shutdown_request_number() SPDLOG_NOEXCEPT {
+    return details::shutdown_request_state_ref().load(std::memory_order_acquire);
+}
+
+// Block until request_shutdown(). Not safe in a signal handler.
+inline void wait_for_shutdown_request() {
+    while (!shutdown_requested()) {
+        details::os::sleep_for_millis(5u);
+    }
+}
+
+// Block until request_shutdown() or until timeout. Not safe in a signal handler.
+// Returns true if a request is pending. A zero (or negative) timeout checks once.
+template <typename Rep, typename Period>
+inline bool wait_for_shutdown_request_for(std::chrono::duration<Rep, Period> timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        if (shutdown_requested()) {
+            return true;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            return false;
+        }
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        unsigned int sleep_ms = 5u;
+        if (left.count() < static_cast<std::chrono::milliseconds::rep>(5)) {
+            if (left.count() > static_cast<std::chrono::milliseconds::rep>(0)) {
+                sleep_ms = static_cast<unsigned int>(left.count());
+            } else {
+                sleep_ms = 1u;
+            }
+        }
+        details::os::sleep_for_millis(sleep_ms);
+    }
+}
 
 // Automatic registration of loggers when using spdlog::create() or spdlog::create_async
 SPDLOG_API void set_automatic_registration(bool automatic_registration);
@@ -292,8 +357,9 @@ SPDLOG_NAMESPACE_END
 //
 
 #ifndef SPDLOG_NO_SOURCE_LOC
-#define SPDLOG_LOGGER_CALL(logger, level, ...) \
-    (logger)->log(SPDLOG_NAMESPACE::source_loc{__FILE__, __LINE__, SPDLOG_FUNCTION}, level, __VA_ARGS__)
+#define SPDLOG_LOGGER_CALL(logger, level, ...)                                              \
+    (logger)->log(SPDLOG_NAMESPACE::source_loc{__FILE__, __LINE__, SPDLOG_FUNCTION}, level, \
+                  __VA_ARGS__)
 #else
 #define SPDLOG_LOGGER_CALL(logger, level, ...) \
     (logger)->log(SPDLOG_NAMESPACE::source_loc{}, level, __VA_ARGS__)
@@ -318,7 +384,8 @@ SPDLOG_NAMESPACE_END
 #endif
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_INFO
-#define SPDLOG_LOGGER_INFO(logger, ...) SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::info, __VA_ARGS__)
+#define SPDLOG_LOGGER_INFO(logger, ...) \
+    SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::info, __VA_ARGS__)
 #define SPDLOG_INFO(...) SPDLOG_LOGGER_INFO(SPDLOG_NAMESPACE::default_logger_raw(), __VA_ARGS__)
 #else
 #define SPDLOG_LOGGER_INFO(logger, ...) (void)0
@@ -326,7 +393,8 @@ SPDLOG_NAMESPACE_END
 #endif
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_WARN
-#define SPDLOG_LOGGER_WARN(logger, ...) SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::warn, __VA_ARGS__)
+#define SPDLOG_LOGGER_WARN(logger, ...) \
+    SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::warn, __VA_ARGS__)
 #define SPDLOG_WARN(...) SPDLOG_LOGGER_WARN(SPDLOG_NAMESPACE::default_logger_raw(), __VA_ARGS__)
 #else
 #define SPDLOG_LOGGER_WARN(logger, ...) (void)0
@@ -334,7 +402,8 @@ SPDLOG_NAMESPACE_END
 #endif
 
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_ERROR
-#define SPDLOG_LOGGER_ERROR(logger, ...) SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::err, __VA_ARGS__)
+#define SPDLOG_LOGGER_ERROR(logger, ...) \
+    SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::err, __VA_ARGS__)
 #define SPDLOG_ERROR(...) SPDLOG_LOGGER_ERROR(SPDLOG_NAMESPACE::default_logger_raw(), __VA_ARGS__)
 #else
 #define SPDLOG_LOGGER_ERROR(logger, ...) (void)0
@@ -344,7 +413,8 @@ SPDLOG_NAMESPACE_END
 #if SPDLOG_ACTIVE_LEVEL <= SPDLOG_LEVEL_CRITICAL
 #define SPDLOG_LOGGER_CRITICAL(logger, ...) \
     SPDLOG_LOGGER_CALL(logger, SPDLOG_NAMESPACE::level::critical, __VA_ARGS__)
-#define SPDLOG_CRITICAL(...) SPDLOG_LOGGER_CRITICAL(SPDLOG_NAMESPACE::default_logger_raw(), __VA_ARGS__)
+#define SPDLOG_CRITICAL(...) \
+    SPDLOG_LOGGER_CRITICAL(SPDLOG_NAMESPACE::default_logger_raw(), __VA_ARGS__)
 #else
 #define SPDLOG_LOGGER_CRITICAL(logger, ...) (void)0
 #define SPDLOG_CRITICAL(...) (void)0
