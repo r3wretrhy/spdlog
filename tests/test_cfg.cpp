@@ -206,3 +206,14 @@ TEST_CASE("uppercase-level-names", "[cfg]") {
     // Reset to info
     spdlog::set_level(spdlog::level::info);
 }
+
+TEST_CASE("whitespace-only-tokens", "[cfg]") {
+    spdlog::set_level(spdlog::level::info);
+    spdlog::drop("l1");
+    const char *argv[] = {"ignore", "SPDLOG_LEVEL=debug, , l1=warn, "};
+    load_argv_levels(2, argv);
+    auto l1 = spdlog::create<test_sink_st>("l1");
+    REQUIRE(l1->level() == spdlog::level::warn);
+    REQUIRE(spdlog::default_logger()->level() == spdlog::level::debug);
+    spdlog::set_level(spdlog::level::info);
+}
