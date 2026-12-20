@@ -61,6 +61,7 @@ inline std::unordered_map<std::string, std::string> extract_key_vals_(const std:
     std::istringstream token_stream(str);
     std::unordered_map<std::string, std::string> rv{};
     while (std::getline(token_stream, token, ',')) {
+        trim_(token);
         if (token.empty()) {
             continue;
         }
